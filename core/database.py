@@ -347,8 +347,8 @@ class EmailAccount(TimestampMixin, Base):
     from_address   = Column(String, default="")
     display_name   = Column(String, nullable=True)   # "Hriday Ranka" — used in From: header
 
-    # OAuth2 (Google / Google Workspace). Tokens stored encrypted via secret_storage.
-    oauth_provider      = Column(String, nullable=True)   # "google" or None
+    # OAuth2 (Google Workspace / Microsoft 365). Tokens stored encrypted via secret_storage.
+    oauth_provider      = Column(String, nullable=True)   # "google", "microsoft", or None
     oauth_access_token  = Column(String, nullable=True)   # encrypted
     oauth_refresh_token = Column(String, nullable=True)   # encrypted
     oauth_token_expiry  = Column(String, nullable=True)   # unix timestamp string

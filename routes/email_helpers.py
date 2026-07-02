@@ -99,13 +99,56 @@ def verify_oauth_state(state: str) -> dict | None:
         return None
 
 
+def _email_oauth_app(provider: str) -> dict:
+    """Resolve OAuth *app* credentials (client id/secret/tenant) for a provider.
+
+    Self-hosted users configure these in the UI (Settings -> Integrations ->
+    email account -> the OAuth panel), persisted in data/settings.json with the
+    client secret encrypted. Environment variables remain a fallback so
+    existing .env-based setups keep working.
+
+    Returns {"client_id", "client_secret", "tenant"} (tenant only meaningful
+    for Microsoft; "common" by default).
+    """
+    from src.secret_storage import decrypt as _dec
+    settings = _load_settings()
+
+    def _resolve(skey, env):
+        return (settings.get(skey) or "").strip() or os.environ.get(env, "").strip()
+
+    def _resolve_secret(skey, env):
+        enc = settings.get(skey) or ""
+        if enc:
+            try:
+                return _dec(enc)
+            except Exception:
+                return ""
+        return os.environ.get(env, "")
+
+    if provider == "microsoft":
+        tenant = _resolve("microsoft_oauth_tenant", "MICROSOFT_OAUTH_TENANT") or "common"
+        return {
+            "client_id": _resolve("microsoft_oauth_client_id", "MICROSOFT_OAUTH_CLIENT_ID"),
+            "client_secret": _resolve_secret("microsoft_oauth_client_secret", "MICROSOFT_OAUTH_CLIENT_SECRET"),
+            "tenant": tenant,
+        }
+    if provider == "google":
+        return {
+            "client_id": _resolve("google_oauth_client_id", "GOOGLE_OAUTH_CLIENT_ID"),
+            "client_secret": _resolve_secret("google_oauth_client_secret", "GOOGLE_OAUTH_CLIENT_SECRET"),
+            "tenant": "",
+        }
+    return {"client_id": "", "client_secret": "", "tenant": ""}
+
+
 def _refresh_google_token(account_id: str) -> str | None:
     """Exchange the stored refresh token for a new access token and persist it."""
     import httpx
     from core.database import SessionLocal as _SL, EmailAccount as _EA
     from src.secret_storage import encrypt as _enc, decrypt as _dec
-    client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
-    client_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+    _app = _email_oauth_app("google")
+    client_id = _app["client_id"]
+    client_secret = _app["client_secret"]
     if not client_id or not client_secret:
         return None
     db = _SL()
@@ -150,6 +193,107 @@ def _get_valid_google_token(account_id: str, cfg: dict) -> str | None:
     return _refresh_google_token(account_id)
 
 
+
+# ── Microsoft (Office 365 / Outlook) OAuth ──
+#
+# Microsoft 365 is accessed via the Graph API (see src/email_graph.py), not
+# IMAP/SMTP XOAUTH2 — Microsoft has disabled Basic Auth for Exchange Online and
+# some tenants block IMAP entirely. Only the OAuth token plumbing lives here,
+# mirroring the Google helpers above; the mail operations live in GraphBackend.
+
+# Graph mail access + offline refresh. `offline_access` yields the refresh
+# token; `User.Read` powers the /me lookup used to auto-fill the address.
+MICROSOFT_OAUTH_SCOPES = "offline_access User.Read Mail.ReadWrite Mail.Send"
+
+
+def _microsoft_tenant() -> str:
+    """Azure AD tenant for the authorize/token endpoints.
+
+    `common` accepts both consumer (outlook.com/hotmail) and work/school
+    accounts; operators can pin a single tenant id in the UI or via env.
+    """
+    return _email_oauth_app("microsoft")["tenant"] or "common"
+
+
+def _refresh_microsoft_token(account_id: str) -> str | None:
+    """Exchange the stored Microsoft refresh token for a new access token.
+
+    Mirrors `_refresh_google_token`. Microsoft's token endpoint wants the
+    `scope` on refresh too, and rotates the refresh token — persist the new
+    one when returned so the grant doesn't silently expire.
+    """
+    import httpx
+    from core.database import SessionLocal as _SL, EmailAccount as _EA
+    from src.secret_storage import encrypt as _enc, decrypt as _dec
+    _app = _email_oauth_app("microsoft")
+    client_id = _app["client_id"]
+    client_secret = _app["client_secret"]
+    if not client_id or not client_secret:
+        return None
+    db = _SL()
+    try:
+        row = db.get(_EA, account_id)
+        if not row or not row.oauth_refresh_token:
+            return None
+        refresh_token = _dec(row.oauth_refresh_token or "")
+        if not refresh_token:
+            return None
+        token_url = f"https://login.microsoftonline.com/{_microsoft_tenant()}/oauth2/v2.0/token"
+        resp = httpx.post(token_url, data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+            "scope": MICROSOFT_OAUTH_SCOPES,
+        }, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        access_token = data["access_token"]
+        row.oauth_access_token = _enc(access_token)
+        row.oauth_token_expiry = str(int(time.time()) + data.get("expires_in", 3600))
+        # Microsoft rotates refresh tokens — keep the latest.
+        if data.get("refresh_token"):
+            row.oauth_refresh_token = _enc(data["refresh_token"])
+        db.commit()
+        return access_token
+    except Exception:
+        logger.warning(f"Microsoft token refresh failed for account {account_id}")
+        return None
+    finally:
+        db.close()
+
+
+def _get_valid_microsoft_token(account_id: str, cfg: dict) -> str | None:
+    """Return a valid Microsoft access token, refreshing if expired or missing."""
+    from src.secret_storage import decrypt as _dec
+    access_token = _dec(cfg.get("oauth_access_token") or "")
+    expiry_str = cfg.get("oauth_token_expiry") or ""
+    if access_token and expiry_str:
+        try:
+            if int(expiry_str) - 60 > time.time():
+                return access_token
+        except (ValueError, TypeError):
+            pass
+    return _refresh_microsoft_token(account_id)
+
+
+def _graph_backend(account_id: str | None, owner: str = ""):
+    """Return a GraphBackend for Microsoft 365 accounts, else None.
+
+    The single dispatch point that decides IMAP vs Graph: callers branch on a
+    non-None return. Resolves the account config (one indexed lookup) and only
+    builds a backend when the account authenticates via Microsoft OAuth.
+    """
+    try:
+        cfg = _get_email_config(account_id, owner=owner)
+    except Exception:
+        return None
+    if cfg.get("oauth_provider") != "microsoft":
+        return None
+    from src.email_graph import GraphBackend
+    return GraphBackend(cfg, owner=owner)
+
+
 def _smtp_security_mode(cfg: dict) -> str:
     raw = str(cfg.get("smtp_security") or "").strip().lower()
     if raw in {"ssl", "starttls", "none"}:
@@ -162,6 +306,14 @@ def _smtp_security_mode(cfg: dict) -> str:
 
 def _send_smtp_message(cfg: dict, from_addr: str, recipients: list[str], message: str | bytes, timeout: int = 30) -> None:
     """Send through SMTP using the configured transport security mode."""
+    # Microsoft 365 accounts send through Graph /sendMail (no SMTP) — Graph
+    # also files the message in Sent Items, so the caller skips the append.
+    if cfg.get("oauth_provider") == "microsoft":
+        from src.email_graph import GraphBackend
+        raw = message.encode() if isinstance(message, str) else message
+        GraphBackend(cfg).send_mime(raw)
+        return
+
     host = cfg["smtp_host"]
     port = int(cfg.get("smtp_port") or 465)
     user = cfg.get("smtp_user") or ""

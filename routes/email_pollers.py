@@ -1107,13 +1107,15 @@ def _scheduled_poll_once() -> dict:
 
                 _send_smtp_message(cfg, cfg["from_address"], recipients, outer.as_string())
 
-                # Append to local Sent folder
-                try:
-                    with _imap(row_account_id, owner=row_owner) as imap:
-                        sent_folder = _detect_sent_folder(imap)
-                        imap.append(_q(sent_folder), "\\Seen", None, outer.as_bytes())
-                except Exception as e:
-                    logger.warning(f"Failed to append scheduled {sid} to Sent: {e}")
+                # Append to local Sent folder. Graph /sendMail already files
+                # the message in Sent Items, so skip the IMAP append there.
+                if cfg.get("oauth_provider") != "microsoft":
+                    try:
+                        with _imap(row_account_id, owner=row_owner) as imap:
+                            sent_folder = _detect_sent_folder(imap)
+                            imap.append(_q(sent_folder), "\\Seen", None, outer.as_bytes())
+                    except Exception as e:
+                        logger.warning(f"Failed to append scheduled {sid} to Sent: {e}")
 
                 _cleanup_compose_uploads(attachments)
 
