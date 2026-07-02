@@ -35,7 +35,7 @@ from routes.email_helpers import (
     _strip_think, _extract_reply, _apply_email_style_mechanics, _load_settings, _save_settings, _get_email_config,
     _send_smtp_message,
     _imap_connect, _imap, _decode_header,
-    _detect_sent_folder, _detect_spam_folder, _imap_move,
+    _detect_sent_folder, _detect_spam_folder, _imap_move, _graph_backend,
     _extract_attachment_text, _extract_text,
     _pre_retrieve_context,
     _attach_compose_uploads, _cleanup_compose_uploads, _q,
@@ -257,47 +257,55 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
     _acct_owner = account_owner or None
 
     conn = None
+    # Microsoft 365 accounts scan through Graph instead of IMAP; the AI
+    # processing below is identical — only the mailbox I/O differs.
+    _gb = _graph_backend(account_id, account_owner)
     try:
         await _emit_progress(progress_cb, "Connecting to mail…")
-        conn = _imap_connect(account_id, owner=account_owner)
         from datetime import timedelta as _td
         since = (datetime.utcnow() - _td(days=max(1, days_back))).strftime("%d-%b-%Y")
         # uid_list carries real IMAP UIDs, matching the email UI/read routes.
         # Using sequence numbers here made background-cached replies miss when
         # the user clicked the same visible message in the UI.
         uid_list = []
-        folders_to_scan = ["INBOX"]
-        if auto_cal:
-            for sent_name in ("Sent", "INBOX/Sent", "Sent Items", "[Gmail]/Sent Mail"):
+        if _gb is not None:
+            for folder in (["INBOX", "Sent"] if auto_cal else ["INBOX"]):
+                for row in _gb.list_since(folder, days_back, 30):
+                    uid_list.append((folder, row["uid"]))
+        else:
+            conn = _imap_connect(account_id, owner=account_owner)
+            folders_to_scan = ["INBOX"]
+            if auto_cal:
+                for sent_name in ("Sent", "INBOX/Sent", "Sent Items", "[Gmail]/Sent Mail"):
+                    try:
+                        st, _ = conn.select(_q(sent_name), readonly=True)
+                        if st == "OK":
+                            folders_to_scan.append(sent_name)
+                            break
+                    except Exception:
+                        continue
+            for folder in folders_to_scan:
                 try:
-                    st, _ = conn.select(_q(sent_name), readonly=True)
-                    if st == "OK":
-                        folders_to_scan.append(sent_name)
-                        break
-                except Exception:
-                    continue
-        for folder in folders_to_scan:
-            try:
-                conn.select(_q(folder), readonly=True)
-                status, data = conn.uid("SEARCH", None, f'(SINCE {since})')
-                if status == "OK" and data[0]:
-                    for u in reversed(data[0].split()[-30:]):
-                        uid_list.append((folder, u))
-            except Exception as _e:
-                logger.warning(f"Folder {folder} scan failed: {_e}")
-        # Some IMAP servers/accounts give unreliable results for SINCE
-        # because of INTERNALDATE/date-header quirks. If the user manually
-        # runs a cacheable email task and SINCE finds nothing, fall back to
-        # the latest visible inbox messages so Clear cache -> Run again can
-        # actually repopulate AI reply/summary/tag caches.
-        if not uid_list:
-            _fb_uids, conn = _latest_inbox_fallback_uids(
-                conn, lambda: _imap_connect(account_id, owner=account_owner)
-            )
-            uid_list.extend(_fb_uids)
-        # Re-select INBOX as default for downstream code (on a clean socket even
-        # if the SEARCH ALL fallback above failed — see #1613).
-        conn.select("INBOX", readonly=True)
+                    conn.select(_q(folder), readonly=True)
+                    status, data = conn.uid("SEARCH", None, f'(SINCE {since})')
+                    if status == "OK" and data[0]:
+                        for u in reversed(data[0].split()[-30:]):
+                            uid_list.append((folder, u))
+                except Exception as _e:
+                    logger.warning(f"Folder {folder} scan failed: {_e}")
+            # Some IMAP servers/accounts give unreliable results for SINCE
+            # because of INTERNALDATE/date-header quirks. If the user manually
+            # runs a cacheable email task and SINCE finds nothing, fall back to
+            # the latest visible inbox messages so Clear cache -> Run again can
+            # actually repopulate AI reply/summary/tag caches.
+            if not uid_list:
+                _fb_uids, conn = _latest_inbox_fallback_uids(
+                    conn, lambda: _imap_connect(account_id, owner=account_owner)
+                )
+                uid_list.extend(_fb_uids)
+            # Re-select INBOX as default for downstream code (on a clean socket even
+            # if the SEARCH ALL fallback above failed — see #1613).
+            conn.select("INBOX", readonly=True)
         if not uid_list:
             return "No recent emails"
         await _emit_progress(progress_cb, f"Found {len(uid_list)} recent email(s); checking cache…")
@@ -347,7 +355,10 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
         except Exception:
             _self_self_addr = ""
 
-        spam_folder = _detect_spam_folder(conn) if auto_spam else None
+        if _gb is not None:
+            spam_folder = "Spam" if auto_spam else None
+        else:
+            spam_folder = _detect_spam_folder(conn) if auto_spam else None
         if auto_spam and not spam_folder:
             logger.warning("Auto-spam enabled but no Junk/Spam folder detected — will classify but not move")
 
@@ -385,14 +396,17 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
             else:
                 _folder, uid = "INBOX", _entry
             try:
-                if _folder != _current_folder:
-                    conn.select(_q(_folder), readonly=True)
-                    _current_folder = _folder
-                st, msg_data = conn.uid("FETCH", uid if isinstance(uid, bytes) else str(uid).encode(), "(RFC822)")
-                if st != "OK":
-                    continue
+                if _gb is not None:
+                    raw = _gb.fetch_mime(uid if isinstance(uid, str) else uid.decode())
+                else:
+                    if _folder != _current_folder:
+                        conn.select(_q(_folder), readonly=True)
+                        _current_folder = _folder
+                    st, msg_data = conn.uid("FETCH", uid if isinstance(uid, bytes) else str(uid).encode(), "(RFC822)")
+                    if st != "OK":
+                        continue
+                    raw = msg_data[0][1]
                 examined += 1
-                raw = msg_data[0][1]
                 msg = email_mod.message_from_bytes(raw)
                 message_id = msg.get("Message-ID", "").strip()
                 if not message_id:
@@ -962,7 +976,9 @@ async def _auto_summarize_pass_single(days_back: int = 1, account_id: str | None
 
                             moved_to = ""
                             if is_spam and auto_spam and spam_folder:
-                                if _imap_move(uid, spam_folder, account_id=account_id, owner=account_owner):
+                                _spam_uid = uid if isinstance(uid, str) else uid.decode()
+                                if (_gb.move(_spam_uid, spam_folder) if _gb is not None
+                                        else _imap_move(uid, spam_folder, account_id=account_id, owner=account_owner)):
                                     moved_to = spam_folder
                                     logger.info(f"Auto-spam moved uid={uid.decode() if isinstance(uid, bytes) else str(uid)} to {spam_folder}: {spam_reason}")
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from email.utils import parseaddr, formataddr
+from email.utils import formataddr
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +314,67 @@ class GraphBackend:
         self.client.request("PATCH", f"/me/messages/{uid}", json={"isRead": bool(read)})
         return True
 
+    def set_flag(self, uid: str, flagged: bool) -> bool:
+        """Toggle the follow-up flag (the IMAP \\Flagged / star equivalent)."""
+        status = "flagged" if flagged else "notFlagged"
+        self.client.request("PATCH", f"/me/messages/{uid}",
+                            json={"flag": {"flagStatus": status}})
+        return True
+
+    def fetch_mime(self, uid: str) -> bytes:
+        """Full RFC822 MIME bytes for a message (Graph `$value`).
+
+        Lets every IMAP flow that does `FETCH (RFC822)` + email.message_from_bytes
+        (attachment extraction, inline images, triage, style analysis) run
+        unchanged on Graph accounts — only the fetch differs.
+        """
+        return self.client.request("GET", f"/me/messages/{uid}/$value", raw_bytes=True)
+
+    def search(self, query: str, folder: str, limit: int) -> dict:
+        """Server-side search, mirroring the IMAP SEARCH route's dict shape.
+
+        Graph `$search` covers from/subject/body in one query (KQL). It
+        disallows `$orderby`/`$skip` and caps paging, so results come back in
+        relevance order limited to `limit`.
+        """
+        fid = self._folder_id(folder)
+        escaped = query.replace('"', '\\"')
+        params = {
+            "$top": str(max(1, int(limit))),
+            "$select": _LIST_SELECT,
+            "$search": f'"{escaped}"',
+        }
+        try:
+            data = self.client.request(
+                "GET", f"/me/mailFolders/{fid}/messages", params=params, count=True)
+        except GraphError as e:
+            return {"emails": [], "total": 0, "query": query, "folder": folder, "error": str(e)}
+        emails = [self._to_list_dict(m) for m in data.get("value", [])]
+        for item in emails:
+            item["folder"] = folder
+        return {"emails": emails, "total": len(emails), "query": query, "folder": folder}
+
+    def list_since(self, folder: str, days_back: int, limit: int = 30) -> list[dict]:
+        """List-dicts for messages received in the last `days_back` days,
+        newest first — the Graph counterpart of `UID SEARCH (SINCE ...)` in the
+        background scan loops (AI triage, auto-translate, urgency)."""
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, days_back)))
+        fid = self._folder_id(folder)
+        params = {
+            "$top": str(max(1, int(limit))),
+            "$select": _LIST_SELECT,
+            "$orderby": "receivedDateTime desc",
+            "$filter": f"receivedDateTime ge {cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        }
+        try:
+            data = self.client.request(
+                "GET", f"/me/mailFolders/{fid}/messages", params=params)
+        except GraphError as e:
+            logger.warning(f"Graph list_since({folder}) failed: {e}")
+            return []
+        return [self._to_list_dict(m) for m in data.get("value", [])]
+
     # ── write ops ──
     def send_mime(self, raw: bytes) -> None:
         """Send a fully-built RFC822 MIME message via Graph.
@@ -326,6 +387,14 @@ class GraphBackend:
         import base64
         b64 = base64.b64encode(raw).decode()
         self.client.request("POST", "/me/sendMail", data=b64, content_type="text/plain")
+
+    def save_draft_mime(self, raw: bytes) -> bool:
+        """Create a draft from RFC822 MIME (the Graph counterpart of the IMAP
+        `APPEND ... \\Draft` in the /draft route). Graph files it in Drafts."""
+        import base64
+        b64 = base64.b64encode(raw).decode()
+        self.client.request("POST", "/me/messages", data=b64, content_type="text/plain")
+        return True
 
     def move(self, uid: str, dest_folder: str) -> bool:
         """Move a message to a destination folder (by app folder name)."""

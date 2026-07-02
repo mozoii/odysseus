@@ -321,6 +321,18 @@ def email_health(accounts: List[Dict[str, Any]],
 
     def _check(_i: int, acc: Dict[str, Any]) -> Dict[str, Any]:
         name = _label(acc)
+        if (acc.get("oauth_provider") or "") == "microsoft":
+            # Graph accounts have no IMAP endpoint — probe the OAuth grant
+            # with a folder list instead.
+            try:
+                from routes.email_helpers import _graph_backend
+                gb = _graph_backend(acc.get("account_id"))
+                res = gb.list_folders() if gb is not None else {"error": "unavailable"}
+                if res.get("error"):
+                    return {"name": name, "ok": False, "error": "auth"}
+                return {"name": name, "ok": True, "error": None}
+            except Exception as e:
+                return {"name": name, "ok": False, "error": _classify_error(e)}
         if not (acc.get("imap_host") or ""):
             return {"name": name, "ok": False, "error": "no_host"}
         try:

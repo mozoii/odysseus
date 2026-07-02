@@ -238,3 +238,77 @@ def test_request_raises_on_persistent_error(monkeypatch):
     monkeypatch.setattr(httpx, "request", lambda *a, **k: _Resp(500, content=b"boom"))
     with pytest.raises(GraphError):
         client.request("GET", "/me/messages")
+
+# ── parity ops (flag, draft, MIME fetch, search, since-scan) ────
+
+def test_set_flag_patches_flag_status():
+    gb = _backend([{}, {}])
+    gb.set_flag("m1", True)
+    gb.set_flag("m1", False)
+    on, off = gb.client.calls
+    assert on["method"] == "PATCH" and on["json"] == {"flag": {"flagStatus": "flagged"}}
+    assert off["json"] == {"flag": {"flagStatus": "notFlagged"}}
+
+
+def test_fetch_mime_requests_raw_value():
+    gb = _backend([b"MIME-Version: 1.0\r\n\r\nbody"])
+    raw = gb.fetch_mime("m1")
+    assert raw.startswith(b"MIME-Version")
+    call = gb.client.calls[0]
+    assert call["path"] == "/me/messages/m1/$value"
+    assert call["raw_bytes"] is True
+
+
+def test_save_draft_mime_posts_base64_message():
+    gb = _backend([{}])
+    gb.save_draft_mime(b"Subject: draft\r\n\r\nhello")
+    call = gb.client.calls[0]
+    assert call["method"] == "POST" and call["path"] == "/me/messages"
+    assert call["content_type"] == "text/plain"
+    assert base64.b64decode(call["data"]) == b"Subject: draft\r\n\r\nhello"
+
+
+def test_search_uses_kql_and_shapes_rows():
+    gb = _backend([{"value": [{
+        "id": "m9", "subject": "invoice", "isRead": True,
+        "from": {"emailAddress": {"name": "A", "address": "a@x.com"}},
+        "receivedDateTime": "2026-06-01T12:30:00Z",
+    }]}])
+    out = gb.search('inv "quoted"', "INBOX", 25)
+    call = gb.client.calls[0]
+    assert call["path"] == "/me/mailFolders/inbox/messages"
+    assert call["params"]["$search"] == '"inv \\"quoted\\""'
+    assert call["params"]["$top"] == "25"
+    assert "$orderby" not in call["params"]  # Graph rejects it with $search
+    assert out["total"] == 1
+    assert out["emails"][0]["uid"] == "m9"
+    assert out["emails"][0]["folder"] == "INBOX"
+
+
+def test_search_returns_error_shape_on_graph_failure():
+    class FailingClient(FakeClient):
+        def request(self, *a, **k):
+            raise GraphError("Graph API error 503")
+    gb = _backend()
+    gb.client = FailingClient()
+    out = gb.search("q", "INBOX", 10)
+    assert out["emails"] == [] and out["total"] == 0 and out["error"]
+
+
+def test_list_since_filters_by_received_date():
+    gb = _backend([{"value": [{"id": "m1", "isRead": False,
+                               "receivedDateTime": "2026-06-01T12:30:00Z"}]}])
+    rows = gb.list_since("INBOX", 3, 30)
+    call = gb.client.calls[0]
+    assert call["params"]["$filter"].startswith("receivedDateTime ge ")
+    assert call["params"]["$top"] == "30"
+    assert rows[0]["uid"] == "m1" and rows[0]["is_read"] is False
+
+
+def test_list_since_swallows_graph_errors():
+    class FailingClient(FakeClient):
+        def request(self, *a, **k):
+            raise GraphError("Graph API error 401")
+    gb = _backend()
+    gb.client = FailingClient()
+    assert gb.list_since("INBOX", 7) == []

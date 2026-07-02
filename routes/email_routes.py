@@ -2085,6 +2085,13 @@ def setup_email_routes():
             if local_only:
                 return indexed_response
 
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                result = _gb.search(q, folder, limit)
+                result["source"] = "graph"
+                result["sync"] = {"source": "graph", "updated_at": datetime.utcnow().isoformat() + "Z"}
+                return result
+
             with _imap(account_id, owner=owner) as conn:
                 # If the user asked for INBOX, try to upgrade to All Mail —
                 # one folder == every email on Gmail-class servers.
@@ -2575,12 +2582,16 @@ def setup_email_routes():
         if not want:
             raise HTTPException(status_code=400, detail="Missing image Content-ID")
         try:
-            with _imap(account_id, owner=owner) as conn:
-                conn.select(_q(folder), readonly=True)
-                status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
-            if status != "OK":
-                raise HTTPException(status_code=404, detail="Email not found")
-            raw = msg_data[0][1]
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                raw = _gb.fetch_mime(uid)
+            else:
+                with _imap(account_id, owner=owner) as conn:
+                    conn.select(_q(folder), readonly=True)
+                    status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
+                if status != "OK":
+                    raise HTTPException(status_code=404, detail="Email not found")
+                raw = msg_data[0][1]
             msg = email_mod.message_from_bytes(raw)
             idx = 0
             for part in msg.walk():
@@ -2626,12 +2637,16 @@ def setup_email_routes():
         Other types are rejected — caller should fall back to download.
         """
         try:
-            with _imap(account_id, owner=owner) as conn:
-                conn.select(_q(folder), readonly=True)
-                status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
-            if status != "OK":
-                return {"error": "Email not found"}
-            raw = msg_data[0][1]
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                raw = _gb.fetch_mime(uid)
+            else:
+                with _imap(account_id, owner=owner) as conn:
+                    conn.select(_q(folder), readonly=True)
+                    status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
+                if status != "OK":
+                    return {"error": "Email not found"}
+                raw = msg_data[0][1]
             msg = email_mod.message_from_bytes(raw)
 
             target_dir = attachment_extract_dir(folder, uid)
@@ -2896,12 +2911,16 @@ def setup_email_routes():
     async def get_attachment_path(uid: str, index: int, folder: str = Query("INBOX"), account_id: str | None = Query(None), owner: str = Depends(require_owner)):
         """Extract attachment to local disk and return the path (for AI to read via read_file)."""
         try:
-            with _imap(account_id, owner=owner) as conn:
-                conn.select(_q(folder), readonly=True)
-                status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
-            if status != "OK":
-                return {"error": "Email not found"}
-            raw = msg_data[0][1]
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                raw = _gb.fetch_mime(uid)
+            else:
+                with _imap(account_id, owner=owner) as conn:
+                    conn.select(_q(folder), readonly=True)
+                    status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
+                if status != "OK":
+                    return {"error": "Email not found"}
+                raw = msg_data[0][1]
             msg = email_mod.message_from_bytes(raw)
 
             target_dir = attachment_extract_dir(folder, uid)
@@ -2939,10 +2958,14 @@ def setup_email_routes():
         """Toggle the \\Flagged flag (a.k.a. favorite / star) on an email.
         Pass `on=true` to favorite, `on=false` to unfavorite."""
         try:
-            with _imap(account_id, owner=owner) as conn:
-                conn.select(_q(folder))
-                if not _store_email_flag(conn, uid, "\\Flagged", add=bool(on)):
-                    return {"success": False, "error": "Email not found"}
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                _gb.set_flag(uid, bool(on))
+            else:
+                with _imap(account_id, owner=owner) as conn:
+                    conn.select(_q(folder))
+                    if not _store_email_flag(conn, uid, "\\Flagged", add=bool(on)):
+                        return {"success": False, "error": "Email not found"}
             _email_index_update_flags(owner, account_id, folder, uid, "\\Flagged", bool(on))
             _invalidate_list_cache(account_id, folder)
             return {"success": True, "flagged": bool(on)}
@@ -3048,6 +3071,30 @@ def setup_email_routes():
                 (cfg.get("imap_user") or "").strip(),
             ]
             own_addrs = [a for i, a in enumerate(own_addrs) if a and a not in own_addrs[:i]]
+
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                own_lower = {a.lower() for a in own_addrs}
+                removed = set()
+                for folder_name in ("INBOX", "Sent"):
+                    folders_checked.append(folder_name)
+                    for query in ("Reminder (Odysseus):", "Reminder:"):
+                        for row in _gb.search(query, folder_name, 50).get("emails", []):
+                            g_uid = row.get("uid")
+                            subj = row.get("subject") or ""
+                            frm = (row.get("from_address") or "").lower()
+                            is_ody = subj.startswith("Reminder (Odysseus):")
+                            is_legacy = subj.startswith("Reminder:") and frm in own_lower
+                            if not g_uid or g_uid in removed or not (is_ody or is_legacy):
+                                continue
+                            try:
+                                _gb.delete(g_uid, permanent=permanent)
+                                removed.add(g_uid)
+                                deleted += 1
+                            except Exception as _e:
+                                logger.warning(f"Graph reminder cleanup failed in {folder_name!r}: {_e}")
+                _invalidate_list_cache(account_id)
+                return {"success": True, "deleted": deleted, "folders_checked": folders_checked}
 
             def _search_quote(value: str) -> str:
                 return '"' + (value or "").replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -3229,12 +3276,16 @@ def setup_email_routes():
         not just shown as source-email chips.
         """
         try:
-            with _imap(account_id, owner=owner) as conn:
-                conn.select(_q(folder), readonly=True)
-                status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
-            if status != "OK":
-                return {"success": False, "error": "Email not found"}
-            raw = msg_data[0][1]
+            _gb = _graph_backend(account_id, owner)
+            if _gb is not None:
+                raw = _gb.fetch_mime(uid)
+            else:
+                with _imap(account_id, owner=owner) as conn:
+                    conn.select(_q(folder), readonly=True)
+                    status, msg_data = _imap_uid_fetch(conn, uid, "(RFC822)")
+                if status != "OK":
+                    return {"success": False, "error": "Email not found"}
+                raw = msg_data[0][1]
             msg = email_mod.message_from_bytes(raw)
             target_dir = attachment_extract_dir(folder, uid)
             filepath = _extract_attachment_to_disk(msg, index, target_dir)
@@ -3497,6 +3548,26 @@ def setup_email_routes():
     @router.get("/resolve-contact")
     async def resolve_contact(name: str = Query(..., description="Name to search for"), owner: str = Depends(require_owner)):
         """Search Sent folder for a contact by name. Returns matching email addresses."""
+        _gb = _graph_backend(None, owner)
+        if _gb is not None:
+            matches = {}
+            for folder in ["Sent", "INBOX", "Drafts"]:
+                for row in _gb.list_since(folder, 365, 100):
+                    candidates = [f'{row.get("from_name") or ""} <{row.get("from_address") or ""}>']
+                    candidates += (row.get("to") or "").split(",")
+                    candidates += (row.get("cc") or "").split(",")
+                    for part in candidates:
+                        part = part.strip()
+                        if not part or name.lower() not in part.lower():
+                            continue
+                        addr_match = re.search(r'<([^>]+)>', part)
+                        addr = (addr_match.group(1) if addr_match else part).strip().lower()
+                        if addr and "@" in addr and addr not in matches:
+                            matches[addr] = part.split("<")[0].strip().strip('"') or addr
+                if len(matches) >= 10:
+                    break
+            results = [{"email": addr, "name": display} for addr, display in matches.items()]
+            return {"contacts": results[:10], "query": name}
         try:
             with _imap(owner=owner) as conn:
                 matches = {}
@@ -3656,9 +3727,16 @@ def setup_email_routes():
                     "message_id": _message_id,
                 }
                 # Microsoft 365: Graph /sendMail already filed the message in
-                # Sent Items, and there's no IMAP to append through.
+                # Sent Items, and there's no IMAP to append through. The
+                # \Answered flag has no Graph equivalent, but the local
+                # "needs response" tag cleanup still applies.
                 if _oauth_provider == "microsoft":
                     delivery_result["sent_folder"] = "Sent Items"
+                    if _source_uid:
+                        try:
+                            _clear_done_response_tags(owner, _account_id, _source_folder, _source_uid)
+                        except Exception as e:
+                            logger.debug(f"clear done-response tags failed for {_source_uid}: {e}")
                     _cleanup_compose_uploads(_atts)
                     return delivery_result
                 try:
@@ -3790,6 +3868,10 @@ def setup_email_routes():
 
         def _do_append():
             try:
+                _gb = _graph_backend(_draft_acct, owner)
+                if _gb is not None:
+                    _gb.save_draft_mime(msg.as_bytes())
+                    return None
                 with _imap(_draft_acct, owner=owner) as imap:
                     drafts_folder = _detect_drafts_folder(imap)
                     imap.append(drafts_folder, "\\Draft", None, msg.as_bytes())
@@ -3814,6 +3896,22 @@ def setup_email_routes():
         """
 
         def _gather_samples() -> tuple[list[str], str | None]:
+            _gb = _graph_backend(None, owner)
+            if _gb is not None:
+                try:
+                    rows = _gb.list_since("Sent", 365, req.sample_count)
+                    out = []
+                    for row in rows:
+                        try:
+                            msg = email_mod.message_from_bytes(_gb.fetch_mime(row["uid"]))
+                        except Exception:
+                            continue
+                        body = (_extract_text(msg) or "").strip()
+                        if body and len(body) > 20:
+                            out.append(body[:1000])
+                    return (out, None) if out else ([], "No sent emails found")
+                except Exception as e:
+                    return [], str(e)
             try:
                 with _imap(owner=owner) as imap:
                     imap.select(_q(_detect_sent_folder(imap)), readonly=True)
@@ -3933,14 +4031,18 @@ def setup_email_routes():
             if uid:
                 try:
                     def _fetch_atts():
-                        with _imap(account_id, owner=owner) as conn:
-                            conn.select(_q(folder), readonly=True)
-                            status, msg_data = _imap_uid_fetch(conn, str(uid), "(BODY.PEEK[])")
-                            if status != "OK" or not msg_data or not msg_data[0]:
-                                return ""
-                            raw = msg_data[0][1]
-                            msg_obj = email_mod.message_from_bytes(raw)
-                            return _extract_attachment_text(msg_obj, max_chars=6000)
+                        _gb = _graph_backend(account_id, owner)
+                        if _gb is not None:
+                            raw = _gb.fetch_mime(str(uid))
+                        else:
+                            with _imap(account_id, owner=owner) as conn:
+                                conn.select(_q(folder), readonly=True)
+                                status, msg_data = _imap_uid_fetch(conn, str(uid), "(BODY.PEEK[])")
+                                if status != "OK" or not msg_data or not msg_data[0]:
+                                    return ""
+                                raw = msg_data[0][1]
+                        msg_obj = email_mod.message_from_bytes(raw)
+                        return _extract_attachment_text(msg_obj, max_chars=6000)
                     att_text = await asyncio.to_thread(_fetch_atts)
                 except Exception as _ae:
                     logger.debug(f"on-demand summarize attachment fetch failed for uid={uid}: {_ae}")
@@ -4783,6 +4885,16 @@ def setup_email_routes():
                 row = db.get(EmailAccount, acc_id)
                 if not row:
                     return {"ok": False, "imap": {"ok": False, "error": "Account not found"}}
+                if (row.oauth_provider or "") == "microsoft":
+                    # Graph accounts have no IMAP/SMTP credentials to probe —
+                    # test the OAuth grant by listing mail folders instead.
+                    gb = _graph_backend(acc_id, owner)
+                    res = gb.list_folders() if gb is not None else {"error": "Graph backend unavailable"}
+                    if res.get("error"):
+                        detail = {"ok": False, "error": "Microsoft Graph connection failed — reconnect the account"}
+                        return {"ok": False, "imap": dict(detail), "smtp": dict(detail)}
+                    return {"ok": True, "imap": {"ok": True, "detail": "Microsoft Graph"},
+                            "smtp": {"ok": True, "detail": "Microsoft Graph"}}
                 saved_body = {
                     "imap_host": row.imap_host or "",
                     "imap_port": row.imap_port or 993,
@@ -4927,7 +5039,6 @@ def setup_email_routes():
         error: str = Query(None),
         request: Request = None,
     ):
-        import urllib.parse
         from fastapi.responses import RedirectResponse as _RR
         from routes.email_helpers import _email_oauth_app
         if error:
